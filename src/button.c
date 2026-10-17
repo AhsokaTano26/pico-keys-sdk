@@ -187,11 +187,10 @@ void button_wait_poll(void) {
 #endif
 
 uint32_t button_timeout_seconds(void) {
-    /* Disabled by default. As LED may not be properly configured,
-       it will not be possible to indicate button press unless it
-       is commissioned. */
+    /* Default to 15 seconds if not commissioned, ensuring user presence
+       button press is always enforced. */
 #ifndef ENABLE_EMULATION
-    return phy_data.up_btn_present ? phy_data.up_btn : 0;
+    return phy_data.up_btn_present ? phy_data.up_btn : 15;
 #else
     return 0;
 #endif

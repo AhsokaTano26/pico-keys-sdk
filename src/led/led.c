@@ -33,6 +33,17 @@ static volatile uint8_t blink_count = 0;
 static volatile uint8_t blink_color = LED_COLOR_GREEN;
 static volatile uint32_t blink_on_ms = 0;
 static volatile uint32_t blink_off_ms = 0;
+static volatile uint32_t confirmation_started = 0;
+static volatile uint32_t confirmation_duration = 0;
+
+void led_confirmation_start(uint32_t duration_ms) {
+    confirmation_started = board_millis();
+    confirmation_duration = duration_ms;
+}
+
+void led_confirmation_stop(void) {
+    confirmation_duration = 0;
+}
 
 void led_set_mode(uint32_t mode) {
     led_mode = mode;
@@ -68,6 +79,15 @@ void led_blinking_task(void) {
     static uint32_t blink_deadline_ms = 0;
 
     uint32_t now = board_millis();
+    uint32_t confirmation_ms = confirmation_duration;
+    if (confirmation_ms != 0 && (uint32_t)(now - confirmation_started) < confirmation_ms &&
+        led_mode == MODE_MOUNTED && !blink_pending && !blink_active) {
+        if (now - last_led_update_ms > 2) {
+            led_driver->set_color(LED_COLOR_MAGENTA, MAX_BTNESS, 1.0f);
+            last_led_update_ms = now;
+        }
+        return;
+    }
     if (blink_pending) {
         blink_pending = false;
         blink_active = true;
@@ -108,6 +128,18 @@ void led_blinking_task(void) {
     uint32_t led_color = (led_mode & LED_COLOR_MASK) >> LED_COLOR_SHIFT;
     uint32_t led_off = (led_mode & LED_OFF_MASK) >> LED_OFF_SHIFT;
     uint32_t led_on = (led_mode & LED_ON_MASK) >> LED_ON_SHIFT;
+
+    /* A zero off interval means a steady output, independent of the
+       previous blinking phase and the optional dimming configuration. */
+    if (led_off == 0) {
+        if (now - last_led_update_ms > 2) {
+            led_driver->set_color(led_color, led_brightness, led_on != 0 ? 1.0f : 0.0f);
+            last_led_update_ms = now;
+        }
+        start_ms = stop_ms = now;
+        led_state = false;
+        return;
+    }
 
     float progress = 0;
 
@@ -181,14 +213,16 @@ void led_init(void) {
     phy_data.led_driver = phy_data.led_driver_present ? phy_data.led_driver : PHY_LED_DRIVER_WS2812;
     phy_data.led_gpio = phy_data.led_gpio_present ? phy_data.led_gpio : PICO_DEFAULT_WS2812_PIN;
 #elif defined(ESP_PLATFORM)
-    #if defined(CONFIG_IDF_TARGET_ESP32S3)
-        #define NEOPIXEL_PIN GPIO_NUM_48
-    #elif defined(CONFIG_IDF_TARGET_ESP32S2)
-        #define NEOPIXEL_PIN GPIO_NUM_15
-    #elif defined(CONFIG_IDF_TARGET_ESP32C6)
-        #define NEOPIXEL_PIN GPIO_NUM_8
-    #else
-        #define NEOPIXEL_PIN GPIO_NUM_27
+    #ifndef NEOPIXEL_PIN
+        #if defined(CONFIG_IDF_TARGET_ESP32S3)
+            #define NEOPIXEL_PIN GPIO_NUM_21
+        #elif defined(CONFIG_IDF_TARGET_ESP32S2)
+            #define NEOPIXEL_PIN GPIO_NUM_15
+        #elif defined(CONFIG_IDF_TARGET_ESP32C6)
+            #define NEOPIXEL_PIN GPIO_NUM_8
+        #else
+            #define NEOPIXEL_PIN GPIO_NUM_27
+        #endif
     #endif
     led_driver = &led_driver_neopixel;
     phy_data.led_driver = phy_data.led_driver_present ? phy_data.led_driver : PHY_LED_DRIVER_NEOPIXEL;

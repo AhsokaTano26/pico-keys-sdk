@@ -315,6 +315,25 @@ void card_exit(void) {
 }
 extern void hid_task(void);
 extern void ccid_task(void);
+static void usb_status_led_task(void) {
+#ifndef ENABLE_EMULATION
+    /* Enumeration is initiated by the host. Reflect its result even when
+       the host has not sent any FIDO or smart-card commands yet. */
+    if (board_millis() < 1000 || is_busy() || is_req_button_pending()) {
+        return;
+    }
+    uint32_t mode = led_get_mode();
+    if (mode != MODE_NOT_MOUNTED && mode != MODE_MOUNTED && mode != MODE_SUSPENDED) {
+        return;
+    }
+    uint32_t status_mode = tud_suspended() ? MODE_SUSPENDED :
+                           tud_mounted() ? MODE_MOUNTED : MODE_NOT_MOUNTED;
+    if (mode != status_mode) {
+        led_set_mode(status_mode);
+    }
+#endif
+}
+
 void usb_task(void) {
 #ifdef USB_ITF_HID
     hid_task();
@@ -326,6 +345,7 @@ void usb_task(void) {
     ccid_task();
 #endif
 #endif
+    usb_status_led_task();
 }
 
 int card_status(uint8_t itf) {

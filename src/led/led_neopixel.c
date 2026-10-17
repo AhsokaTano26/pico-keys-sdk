@@ -57,14 +57,16 @@ static inline uint32_t neopixel_rgb_ordered(uint8_t r, uint8_t g, uint8_t b) {
     }
 }
 
-#if defined(CONFIG_IDF_TARGET_ESP32S3)
-    #define NEOPIXEL_PIN GPIO_NUM_48
-#elif defined(CONFIG_IDF_TARGET_ESP32S2)
-    #define NEOPIXEL_PIN GPIO_NUM_15
-#elif defined(CONFIG_IDF_TARGET_ESP32C6)
-    #define NEOPIXEL_PIN GPIO_NUM_8
-#else
-    #define NEOPIXEL_PIN GPIO_NUM_27
+#ifndef NEOPIXEL_PIN
+    #if defined(CONFIG_IDF_TARGET_ESP32S3)
+        #define NEOPIXEL_PIN GPIO_NUM_21
+    #elif defined(CONFIG_IDF_TARGET_ESP32S2)
+        #define NEOPIXEL_PIN GPIO_NUM_15
+    #elif defined(CONFIG_IDF_TARGET_ESP32C6)
+        #define NEOPIXEL_PIN GPIO_NUM_8
+    #else
+        #define NEOPIXEL_PIN GPIO_NUM_27
+    #endif
 #endif
 
 void led_driver_init_neopixel(void) {
