@@ -296,6 +296,7 @@ int driver_process_usb_packet_ccid(uint8_t itf, uint16_t rx_read) {
                 led_set_mode(MODE_MOUNTED);
             }
             else if (ccid_header[itf]->bMessageType == CCID_POWER_OFF) {
+                apdu_session_invalidate();
                 if (ccid_status == 0) {
                     //card_exit(0);
                 }
@@ -439,6 +440,7 @@ static void ccid_init_cb(void) {
 }
 
 static void ccid_reset_cb(uint8_t rhport) {
+    apdu_session_invalidate();
     itf_num = 0;
     wcid_event_len = 0;
     wcid_event_pending = false;

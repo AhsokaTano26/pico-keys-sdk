@@ -348,6 +348,9 @@ uint16_t emul_read(uint8_t itf) {
                 if (valread > 0) {
                     if (len == 1) {
                         uint8_t c = emul_rx[0];
+                        if (c == 0 || c == 1 || c == 2) {
+                            apdu_session_invalidate();
+                        }
                         if (c == 4) {
                             driver_write_emul(itf, CONST_BYTE_ARRAY(ccid_atr ? ccid_atr + 1 : NULL, ccid_atr ? ccid_atr[0] : 0));
                         }

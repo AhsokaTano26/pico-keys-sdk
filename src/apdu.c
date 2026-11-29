@@ -17,6 +17,15 @@
 
 #include "picokeys.h"
 #include "apdu.h"
+#include <stdatomic.h>
+
+static _Atomic(uint32_t) session_generation;
+uint32_t apdu_session_epoch(void) {
+    return atomic_load_explicit(&session_generation, memory_order_acquire);
+}
+void apdu_session_invalidate(void) {
+    atomic_fetch_add_explicit(&session_generation, 1u, memory_order_release);
+}
 #include "led/led.h"
 #include "usb.h"
 #include <stdio.h>
@@ -35,10 +44,18 @@ bool is_chaining = false;
 uint8_t chain_buf[2038];
 uint8_t *chain_ptr = NULL;
 static uint8_t chain_header[4];
+static uint32_t observed_session_generation;
+static uint32_t observed_app_generation;
 
 struct apdu apdu;
 
 int process_apdu(void) {
+    /* Application unload belongs on the card/APDU thread, never a USB callback. */
+    uint32_t generation = apdu_session_epoch();
+    if (observed_app_generation != generation) {
+        observed_app_generation = generation;
+        if (current_app && current_app->unload) current_app->unload();
+    }
     bool is_select = INS(apdu) == 0xA4 && P1(apdu) == 0x04 && (P2(apdu) == 0x00 || P2(apdu) == 0x04);
     led_set_mode(MODE_PROCESSING);
     if (CLA(apdu) & 0x10) {
@@ -96,6 +113,7 @@ int process_apdu(void) {
         }
     }
     if (!(CLA(apdu) & 0x10) && (CLA(apdu) & 0x0C) && (!current_app || !current_app->supports_secure_messaging)) {
+        if (current_app && current_app->unload) current_app->unload();
         return SW_CLA_NOT_SUPPORTED();
     }
     if (INS(apdu) == 0xA4 && P1(apdu) == 0x04 && (P2(apdu) == 0x00 || P2(apdu) == 0x4)) { //select by AID
@@ -113,6 +131,21 @@ int process_apdu(void) {
 uint16_t apdu_process(uint8_t itf, const_byte_array_t buffer) {
     uint32_t expected_size;
     uint16_t buffer_size = 0;
+
+    /* GET RESPONSE is handled here without visiting the application. Discard
+     * both transport continuations before serving anything in a new session. */
+    uint32_t generation = apdu_session_epoch();
+    if (observed_session_generation != generation) {
+        observed_session_generation = generation;
+        response_pending = false;
+        rdata_gr = NULL;
+        rdata_bk = 0;
+        apdu.rlen = 0;
+        is_chaining = false;
+        chain_ptr = NULL;
+        memset(chain_buf, 0, sizeof(chain_buf));
+        memset(chain_header, 0, sizeof(chain_header));
+    }
 
     if (buffer.len < 4 || buffer.len > UINT16_MAX || buffer.data == NULL) {
         return 0;

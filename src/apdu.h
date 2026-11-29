@@ -36,6 +36,10 @@ typedef struct app {
 extern bool app_exists(const_byte_array_t aid);
 extern int register_app(int (*)(app_t *, uint8_t), const uint8_t *);
 extern int select_app(const_byte_array_t aid);
+/* Transport callbacks only advance an epoch. Applications clear session
+ * secrets on the APDU thread, avoiding concurrent unload/crypto operations. */
+extern uint32_t apdu_session_epoch(void);
+extern void apdu_session_invalidate(void);
 
 typedef struct cmd {
     uint8_t ins;
