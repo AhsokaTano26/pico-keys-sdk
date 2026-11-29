@@ -105,6 +105,22 @@ extern void usb_send_event(uint32_t flag);
 extern void timeout_stop(void);
 extern void timeout_start(void);
 extern bool is_busy(void);
+/* Optional application transport hooks. USB callbacks must bracket access to
+   the shared APDU / CTAP engine; default implementations preserve USB behavior. */
+extern bool picokey_transport_usb_begin(void);
+extern int picokey_transport_init(void);
+extern void picokey_transport_usb_end(void);
+extern void picokey_transport_usb_request(void);
+extern bool picokey_transport_busy(void);
+extern bool picokey_transport_connected(void);
+extern void picokey_transport_task(void);
+extern bool picokey_transport_wait_button(uint32_t timeout_seconds, int *result);
+#ifdef USB_ITF_HID
+extern bool hid_transport_idle(void);
+#endif
+#ifdef USB_ITF_CCID
+extern bool ccid_transport_idle(void);
+#endif
 extern void usb_desc_setup(void);
 
 #ifdef USB_ITF_HID

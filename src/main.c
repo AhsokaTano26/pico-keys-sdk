@@ -114,6 +114,7 @@ void execute_tasks(void) {
 #endif
     rest_task();
 #endif
+    picokey_transport_task();
     usb_task();
     led_blinking_task();
 #ifdef ENABLE_LVGL_UI
@@ -189,11 +190,14 @@ int main(void) {
     usb_init();
 
 #ifndef ENABLE_EMULATION
+    /* Initialize transport arbitration before USB callbacks can run. */
+    picokey_transport_init();
 #ifdef ESP_PLATFORM
     gpio_pad_select_gpio(BOOT_PIN);
     gpio_set_direction(BOOT_PIN, GPIO_MODE_INPUT);
     gpio_pulldown_dis(BOOT_PIN);
     gpio_pullup_en(BOOT_PIN);
+    button_init();
     tusb_cfg.string_descriptor[3] = pico_serial_str;
     if (phy_data.usb_product_present) {
         tusb_cfg.string_descriptor[2] = phy_data.usb_product;

@@ -26,6 +26,13 @@
 #include "hardware/gpio.h"
 #elif defined(ESP_PLATFORM)
 #include "driver/gpio.h"
+#if CONFIG_IDF_TARGET_ESP32S3
+#include "button_config.h"
+#include "esp_log.h"
+#if !BUTTON_USE_TTP223
+#include "driver/touch_sensor.h"
+#endif
+#endif
 #endif
 #include "usb.h"
 #include "signal.h"
@@ -37,7 +44,8 @@ int (*button_pressed_cb)(uint8_t) = NULL;
 static bool req_button_pending = false;
 #ifndef ENABLE_EMULATION
 static bool async_button_wait = false;
-static bool async_button_pressed = false;
+static uint32_t async_button_armed = 0;
+static uint32_t async_button_pressed = 0;
 static uint32_t async_button_started = 0;
 static uint32_t async_button_timeout = 0;
 static uint32_t async_button_led_mode = MODE_MOUNTED;
@@ -100,6 +108,186 @@ static bool picok_board_button_read(void) {
     return true; // always unpressed
 }
 #endif
+#if defined(ESP_PLATFORM) && CONFIG_IDF_TARGET_ESP32S3
+static uint32_t inputs_polled;
+static uint32_t inputs_state, inputs_candidate;
+static uint32_t input_changed[15];
+
+#if BUTTON_USE_TTP223
+#define SENSOR_COUNT 1u
+_Static_assert(BUTTON_TTP223_ACTIVE_LEVEL == 0 || BUTTON_TTP223_ACTIVE_LEVEL == 1,
+               "TTP223 active level must be 0 or 1");
+static bool ttp223_ready;
+static uint32_t ttp223_started;
+
+static bool ttp223_starting(uint32_t now) {
+    return (uint32_t)(now - ttp223_started) < BUTTON_TTP223_STARTUP_MS;
+}
+
+static bool ttp223_pressed(void) {
+    return gpio_get_level((gpio_num_t)BUTTON_TTP223_GPIO) == BUTTON_TTP223_ACTIVE_LEVEL;
+}
+
+void button_init(void) {
+    const int gpio = BUTTON_TTP223_GPIO;
+    ttp223_ready = false;
+    if (!GPIO_IS_VALID_GPIO(gpio) || gpio == BOOT_PIN || gpio == 19 || gpio == 20 ||
+        (phy_data.led_gpio_present && phy_data.led_gpio == (unsigned)gpio)) {
+        ESP_LOGE("button", "Invalid/conflicting TTP223 GPIO %d; input disabled", gpio);
+        return;
+    }
+    gpio_config_t config = {
+        .pin_bit_mask = UINT64_C(1) << gpio,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = BUTTON_TTP223_ACTIVE_LEVEL == 0 ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE,
+        .pull_down_en = BUTTON_TTP223_ACTIVE_LEVEL == 1 ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t err = gpio_config(&config);
+    if (err != ESP_OK) {
+        ESP_LOGE("button", "TTP223 GPIO setup failed: %s", esp_err_to_name(err));
+        return;
+    }
+    ttp223_started = board_millis();
+    ttp223_ready = true;
+}
+
+static uint32_t button_sensor_read(uint32_t now) {
+    return ttp223_ready && !ttp223_starting(now) && ttp223_pressed() ? 2u : 0u;
+}
+#else
+static const uint8_t touch_gpios[] = {BUTTON_TOUCH_GPIOS};
+#define TOUCH_COUNT (sizeof(touch_gpios) / sizeof(touch_gpios[0]))
+#define SENSOR_COUNT TOUCH_COUNT
+_Static_assert(TOUCH_COUNT <= 14, "Too many touch inputs");
+_Static_assert(BUTTON_TOUCH_RELEASE_PERCENT > 0 &&
+               BUTTON_TOUCH_RELEASE_PERCENT < BUTTON_TOUCH_PRESS_PERCENT,
+               "Invalid touch hysteresis");
+static struct {
+    uint32_t baseline;
+    uint64_t sum;
+    unsigned samples;
+    bool pressed;
+} touch_inputs[TOUCH_COUNT];
+static bool touch_ready;
+
+void button_init(void) {
+    if (TOUCH_COUNT == 0) {
+        return;
+    }
+    uint32_t used = 0;
+    for (size_t i = 0; i < TOUCH_COUNT; ++i) {
+        unsigned gpio = touch_gpios[i];
+        if (gpio < 1 || gpio > 14 || (used & (1u << gpio)) ||
+            (phy_data.led_gpio_present && phy_data.led_gpio == gpio)) {
+            ESP_LOGE("button", "Invalid/conflicting touch GPIO %u; touch disabled", gpio);
+            return;
+        }
+        used |= 1u << gpio;
+    }
+    esp_err_t err = touch_pad_init();
+    if (err != ESP_OK) {
+        ESP_LOGE("button", "Touch init failed: %s", esp_err_to_name(err));
+        return;
+    }
+    for (size_t i = 0; i < TOUCH_COUNT && err == ESP_OK; ++i) {
+        err = touch_pad_config((touch_pad_t)touch_gpios[i]);
+    }
+    if (err == ESP_OK) err = touch_pad_set_fsm_mode(TOUCH_FSM_MODE_TIMER);
+    if (err == ESP_OK) err = touch_pad_fsm_start();
+    if (err != ESP_OK) {
+        ESP_LOGE("button", "Touch setup failed: %s", esp_err_to_name(err));
+        touch_pad_deinit();
+        return;
+    }
+    touch_ready = true;
+}
+
+static uint32_t button_sensor_read(uint32_t now) {
+    uint32_t raw = 0;
+    for (size_t i = 0; touch_ready && i < TOUCH_COUNT; ++i) {
+        uint32_t value;
+        if (now < 500 || touch_pad_read_raw_data((touch_pad_t)touch_gpios[i], &value) != ESP_OK ||
+            value == 0 || value >= 0x3fffff) {
+            /* A failed measurement cannot synthesize a release. */
+            raw |= inputs_state & (1u << (i + 1));
+            continue;
+        }
+        if (touch_inputs[i].samples < 32) {
+            touch_inputs[i].sum += value;
+            if (++touch_inputs[i].samples == 32)
+                touch_inputs[i].baseline = touch_inputs[i].sum / 32;
+            continue;
+        }
+        unsigned percent = touch_inputs[i].pressed ? BUTTON_TOUCH_RELEASE_PERCENT : BUTTON_TOUCH_PRESS_PERCENT;
+        touch_inputs[i].pressed = (uint64_t)value * 100 >
+            (uint64_t)touch_inputs[i].baseline * (100 + percent);
+        if (touch_inputs[i].pressed) raw |= 1u << (i + 1);
+    }
+    return raw;
+}
+#endif
+
+/* Bit 0 is BOOT; other bits are independent confirmation inputs.
+ * The selected sensor backend is sampled once per 10 ms, even while busy.
+ */
+static uint32_t button_inputs_read(void) {
+    uint32_t now = board_millis();
+    if ((uint32_t)(now - inputs_polled) < 10) return inputs_state;
+    inputs_polled = now;
+    uint32_t raw = (picok_board_button_read() ? 1u : 0u) | button_sensor_read(now);
+    for (size_t i = 0; i <= SENSOR_COUNT; ++i) {
+        uint32_t bit = 1u << i;
+        if ((raw ^ inputs_candidate) & bit) {
+            inputs_candidate ^= bit;
+            input_changed[i] = now;
+        }
+        if ((uint32_t)(now - input_changed[i]) >= BUTTON_INPUT_DEBOUNCE_MS)
+            inputs_state = (inputs_state & ~bit) | (inputs_candidate & bit);
+    }
+    return inputs_state;
+}
+#else
+void button_init(void) {}
+static uint32_t button_inputs_read(void) {
+    return picok_board_button_read() ? 1u : 0u;
+}
+#endif
+
+/* An asserted input must not become armed merely because its press has not
+ * finished debouncing yet. Startup/failed TTP223 inputs stay disarmed; BOOT
+ * remains independently usable. Re-arm only after a stable idle level.
+ */
+static uint32_t button_inputs_held(void) {
+    uint32_t held = button_inputs_read();
+    bool boot_pressed = picok_board_button_read();
+#if defined(ESP_PLATFORM) && CONFIG_IDF_TARGET_ESP32S3
+    uint32_t now = board_millis();
+    uint32_t raw = (inputs_candidate & ~1u) | (boot_pressed ? 1u : 0u);
+#if BUTTON_USE_TTP223
+    raw &= ~2u;
+    if (ttp223_ready && !ttp223_starting(now) && ttp223_pressed()) raw |= 2u;
+    if (!ttp223_ready || (uint32_t)(now - ttp223_started) <
+        BUTTON_TTP223_STARTUP_MS + BUTTON_INPUT_DEBOUNCE_MS) held |= 2u;
+#endif
+    for (size_t i = 0; i <= SENSOR_COUNT; ++i) {
+        uint32_t bit = 1u << i;
+        /* Capture a physical press even between 10 ms sampling ticks. A short
+         * idle pulse cannot re-arm a pre-held input until idle is stable.
+         */
+        if ((raw ^ inputs_candidate) & bit) {
+            inputs_candidate = (inputs_candidate & ~bit) | (raw & bit);
+            input_changed[i] = now;
+        }
+        if ((uint32_t)(now - input_changed[i]) < BUTTON_INPUT_DEBOUNCE_MS) held |= bit;
+    }
+    held |= inputs_candidate;
+#else
+    if (boot_pressed) held |= 1u;
+#endif
+    return held;
+}
+
 static bool button_pressed_state = false;
 static uint32_t button_pressed_time = 0;
 static uint8_t button_press = 0;
@@ -129,7 +317,8 @@ void button_wait_start_timeout(uint32_t timeout_seconds) {
     signal_emit_param(SIGNAL_USER_PRESENCE_REQUEST, &data);
     cancel_button = false;
     async_button_wait = true;
-    async_button_pressed = picok_board_button_read();
+    async_button_armed = ~button_inputs_held();
+    async_button_pressed = 0;
     async_button_started = board_millis();
     async_button_timeout = button_timeout;
     async_button_led_mode = led_get_mode();
@@ -141,11 +330,10 @@ void button_wait_poll(void) {
     if (!async_button_wait) {
         return;
     }
-    bool pressed = picok_board_button_read();
+    uint32_t pressed = button_inputs_read();
     uint32_t now = board_millis();
-    if (!async_button_pressed && pressed) {
-        async_button_pressed = true;
-    }
+    async_button_armed |= ~button_inputs_held();
+    async_button_pressed |= pressed & async_button_armed;
     button_event_t result = BUTTON_EV_NONE;
     if (cancel_button) {
         result = BUTTON_EV_CANCELLED;
@@ -153,7 +341,7 @@ void button_wait_poll(void) {
     else if (async_button_started + async_button_timeout < now || (async_button_pressed && async_button_started + 15000 < now)) {
         result = BUTTON_EV_TIMEOUT;
     }
-    else if (async_button_pressed && !pressed) {
+    else if (async_button_pressed & ~pressed) {
         result = BUTTON_EV_PRESSED;
     }
     if (result == BUTTON_EV_NONE) {
@@ -198,6 +386,9 @@ uint32_t button_timeout_seconds(void) {
 
 void button_task(void) {
 #ifndef ENABLE_EMULATION
+#if defined(ESP_PLATFORM) && CONFIG_IDF_TARGET_ESP32S3
+    (void)button_inputs_read();
+#endif
     uint32_t now = board_millis();
     if (now > 1000 && now - button_last_poll >= 10 && (async_button_wait || !is_busy())) { // wait 1 second to boot up
 #ifdef PICO_PLATFORM
@@ -205,7 +396,8 @@ void button_task(void) {
             return;
         }
 #endif
-        bool current_button_state = picok_board_button_read();
+        /* Only BOOT drives long-press and OTP callbacks. */
+        bool current_button_state = (button_inputs_read() & 1u) != 0;
 #ifdef PICO_PLATFORM
         multicore_lockout_end_timeout_us(1000);
 #endif

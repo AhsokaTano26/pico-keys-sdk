@@ -288,7 +288,7 @@ int (*hid_set_report_cb)(uint8_t, uint8_t, hid_report_type_t, uint8_t const *, u
 // Invoked when received SET_REPORT control request or
 // received data on OUT endpoint ( Report ID = 0, Type = 0 )
 
-void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t const *buffer, uint16_t bufsize) {
+static void process_hid_report(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t const *buffer, uint16_t bufsize) {
     // This example doesn't use multiple report and report ID
     (void) itf;
     (void) report_id;
@@ -308,6 +308,30 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t rep
             }
         }
     }
+}
+
+void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t const *buffer, uint16_t bufsize) {
+    if (!picokey_transport_usb_begin()) {
+        if (itf == ITF_HID_CTAP && bufsize == HID_RPT_SIZE && (buffer[4] & TYPE_INIT)) {
+            uint8_t busy[HID_RPT_SIZE] = {0};
+            memcpy(busy, buffer, 4);
+            busy[4] = CTAPHID_ERROR;
+            busy[6] = 1;
+            busy[7] = 0x06; // Channel busy; do not touch the shared CTAP buffers.
+            tud_hid_n_report(itf, 0, busy, sizeof(busy));
+        }
+        return;
+    }
+    picokey_transport_usb_request();
+    process_hid_report(itf, report_id, report_type, buffer, bufsize);
+    picokey_transport_usb_end();
+}
+
+bool hid_transport_idle(void) {
+    return msg_packet.len == 0 &&
+           (ITF_HID_CTAP == ITF_INVALID || !hid_tx ||
+            (hid_tx[ITF_HID_CTAP].w_ptr == hid_tx[ITF_HID_CTAP].r_ptr &&
+             last_write_result[ITF_HID_CTAP] != WRITE_PENDING));
 }
 
 uint32_t last_cmd_time = 0, last_packet_time = 0;
@@ -666,7 +690,7 @@ void driver_exec_finished_cont_hid(uint8_t itf, uint16_t size_next, uint16_t off
     }
 }
 
-void hid_task(void) {
+static void process_hid_task(void) {
     const uint32_t status_poll_interval_ms = 1;
     static uint32_t last_status_poll_ms = 0;
 #ifdef ENABLE_EMULATION
@@ -723,4 +747,12 @@ void hid_task(void) {
         send_hid_report(REPORT_ID_KEYBOARD);
     }
 #endif
+}
+
+void hid_task(void) {
+    if (!picokey_transport_usb_begin()) {
+        return;
+    }
+    process_hid_task();
+    picokey_transport_usb_end();
 }
