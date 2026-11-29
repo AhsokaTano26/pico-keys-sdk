@@ -36,6 +36,7 @@ extern void button_wait_start(void);
 extern void button_wait_poll(void);
 extern volatile uint32_t button_pressed_duration;
 extern void button_task(void);
+extern void button_init(void);
 extern volatile bool cancel_button;
 extern bool touch_accept_button;
 extern volatile bool force_button_wait;

@@ -190,7 +190,7 @@ static int driver_init_ccid(uint8_t itf) {
     return PICOKEYS_OK;
 }
 
-void tud_vendor_rx_cb(uint8_t itf, const uint8_t *buffer, uint16_t bufsize) {
+static void process_vendor_rx(uint8_t itf, const uint8_t *buffer, uint16_t bufsize) {
     (void)buffer;
     (void)bufsize;
     uint32_t len = tud_vendor_n_available(itf);
@@ -209,6 +209,43 @@ void tud_vendor_rx_cb(uint8_t itf, const uint8_t *buffer, uint16_t bufsize) {
         }
         len -= tlen;
     } while (len > 0);
+}
+
+void tud_vendor_rx_cb(uint8_t itf, const uint8_t *buffer, uint16_t bufsize) {
+    if (!picokey_transport_usb_begin()) {
+        uint8_t discarded[64];
+        uint32_t available;
+        while ((available = tud_vendor_n_available(itf)) != 0) {
+            uint32_t len = tud_vendor_n_read(itf, discarded, MIN(available, sizeof(discarded)));
+            if (len == 0) {
+                break;
+            }
+            if (len >= CCID_MSG_HEADER_SIZE) {
+                uint8_t busy[CCID_MSG_HEADER_SIZE] = {0};
+                busy[0] = 0x80; // RDR_to_PC_DataBlock
+                busy[5] = discarded[5];
+                busy[6] = discarded[6];
+                busy[7] = 0x40; // Command failed, card present.
+                busy[8] = 0xe0; // Slot busy.
+                tud_vendor_n_write(itf, busy, sizeof(busy));
+                tud_vendor_n_write_flush(itf);
+            }
+        }
+        return;
+    }
+    picokey_transport_usb_request();
+    process_vendor_rx(itf, buffer, bufsize);
+    picokey_transport_usb_end();
+}
+
+bool ccid_transport_idle(void) {
+    for (uint8_t itf = 0; itf < ITF_SC_TOTAL; ++itf) {
+        if (ccid_rx[itf].w_ptr != ccid_rx[itf].r_ptr ||
+            ccid_tx[itf].w_ptr != ccid_tx[itf].r_ptr) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static int driver_write_ccid(uint8_t itf, const_byte_array_t buffer) {
@@ -390,7 +427,7 @@ void driver_exec_finished_cont_ccid(uint8_t itf, uint16_t size_next, uint16_t of
     ccid_write_offset(itf, size_next+10, offset);
 }
 
-void ccid_task(void) {
+static void process_ccid_task(void) {
     const uint32_t status_poll_interval_ms = 1;
     static uint32_t last_status_poll_ms[8] = {0};
     uint32_t now_ms = board_millis();
@@ -422,6 +459,14 @@ void ccid_task(void) {
             }
         }
     }
+}
+
+void ccid_task(void) {
+    if (!picokey_transport_usb_begin()) {
+        return;
+    }
+    process_ccid_task();
+    picokey_transport_usb_end();
 }
 
 void ccid_init(void) {

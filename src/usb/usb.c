@@ -240,7 +240,20 @@ void timeout_start(void) {
 }
 
 bool is_busy(void) {
-    return timeout > 0;
+    return timeout > 0 || picokey_transport_busy();
+}
+
+WEAK bool picokey_transport_usb_begin(void) { return true; }
+WEAK int picokey_transport_init(void) { return 0; }
+WEAK void picokey_transport_usb_end(void) { }
+WEAK void picokey_transport_usb_request(void) { }
+WEAK bool picokey_transport_busy(void) { return false; }
+WEAK bool picokey_transport_connected(void) { return false; }
+WEAK void picokey_transport_task(void) { }
+WEAK bool picokey_transport_wait_button(uint32_t timeout_seconds, int *result) {
+    (void)timeout_seconds;
+    (void)result;
+    return false;
 }
 
 void usb_send_event(uint32_t flag) {
@@ -326,7 +339,8 @@ static void usb_status_led_task(void) {
     if (mode != MODE_NOT_MOUNTED && mode != MODE_MOUNTED && mode != MODE_SUSPENDED) {
         return;
     }
-    uint32_t status_mode = tud_suspended() ? MODE_SUSPENDED :
+    uint32_t status_mode = picokey_transport_connected() ? MODE_MOUNTED :
+                           tud_suspended() ? MODE_SUSPENDED :
                            tud_mounted() ? MODE_MOUNTED : MODE_NOT_MOUNTED;
     if (mode != status_mode) {
         led_set_mode(status_mode);

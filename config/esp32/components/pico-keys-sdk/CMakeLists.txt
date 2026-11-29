@@ -11,6 +11,7 @@ set(PICOKEYS_INCLUDE_DIRS
 )
 
 set(PICOKEYS_REQUIRES
+    driver
     bootloader_support
     app_update
     esp_partition

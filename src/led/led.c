@@ -212,6 +212,11 @@ void led_init(void) {
     led_driver = &led_driver_ws2812;
     phy_data.led_driver = phy_data.led_driver_present ? phy_data.led_driver : PHY_LED_DRIVER_WS2812;
     phy_data.led_gpio = phy_data.led_gpio_present ? phy_data.led_gpio : PICO_DEFAULT_WS2812_PIN;
+#elif defined(ESP_PLATFORM) && defined(PICOKEYS_ESP_GPIO_LED_PIN)
+    /* A fixed single-color board LED must not inherit an old RGB driver or pin. */
+    led_driver = &led_driver_pico;
+    phy_data.led_driver = PHY_LED_DRIVER_PICO;
+    phy_data.led_gpio = PICOKEYS_ESP_GPIO_LED_PIN;
 #elif defined(ESP_PLATFORM)
     #ifndef NEOPIXEL_PIN
         #if defined(CONFIG_IDF_TARGET_ESP32S3)

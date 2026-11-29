@@ -21,7 +21,14 @@
 #ifdef PICO_PLATFORM
 #include "hardware/gpio.h"
 #endif
-#ifdef PICO_DEFAULT_LED_PIN
+#if defined(ESP_PLATFORM) && defined(PICOKEYS_ESP_GPIO_LED_PIN)
+static uint8_t gpio = PICOKEYS_ESP_GPIO_LED_PIN;
+#ifndef PICOKEYS_ESP_GPIO_LED_ACTIVE_LEVEL
+#define PICOKEYS_ESP_GPIO_LED_ACTIVE_LEVEL 1
+#endif
+_Static_assert(PICOKEYS_ESP_GPIO_LED_ACTIVE_LEVEL == 0 || PICOKEYS_ESP_GPIO_LED_ACTIVE_LEVEL == 1,
+               "GPIO LED active level must be 0 or 1");
+#elif defined(PICO_DEFAULT_LED_PIN)
 static uint8_t gpio = PICO_DEFAULT_LED_PIN;
 #else
 static uint8_t gpio = 0;
@@ -41,13 +48,22 @@ static void led_driver_init_pico(void) {
         gpio = phy_data.led_gpio;
     }
     gpio_init(gpio);
+#if defined(ESP_PLATFORM) && defined(PICOKEYS_ESP_GPIO_LED_PIN)
+    gpio_put(gpio, !PICOKEYS_ESP_GPIO_LED_ACTIVE_LEVEL);
+#endif
     gpio_set_dir(gpio, GPIO_OUT);
 }
 
 static void led_driver_color_pico(uint8_t color, uint32_t led_brightness, float progress) {
+#if defined(ESP_PLATFORM) && defined(PICOKEYS_ESP_GPIO_LED_PIN)
+    bool on = color != LED_COLOR_OFF && led_brightness != 0 && progress >= 0.5f &&
+              (!phy_data.led_brightness_present || phy_data.led_brightness != 0);
+    gpio_put(gpio, on ? PICOKEYS_ESP_GPIO_LED_ACTIVE_LEVEL : !PICOKEYS_ESP_GPIO_LED_ACTIVE_LEVEL);
+#else
     (void)color;
     (void)led_brightness;
     gpio_put(gpio, progress >= 0.5);
+#endif
 }
 
 led_driver_t led_driver_pico = {
