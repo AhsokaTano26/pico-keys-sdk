@@ -19,6 +19,7 @@
 #define _LED_H_
 
 #include <stdint.h>
+#include <stdbool.h>
 
 enum {
     LED_COLOR_OFF = 0,
@@ -71,9 +72,14 @@ extern void led_blinking_task(void);
 extern void led_off_all(void);
 extern void led_init(void);
 
+typedef struct { uint32_t rgb; uint8_t brightness, priority; } led_frame_t;
+bool picokey_led_frame(uint32_t now, led_frame_t *frame);
+bool picokey_led_blink(uint8_t count, uint8_t color, uint32_t on_ms, uint32_t off_ms);
+
 typedef struct {
     void (*init)(void);
     void (*set_color)(uint8_t color, uint32_t led_brightness, float progress);
+    void (*set_rgb)(uint32_t rgb, uint8_t brightness);
 } led_driver_t;
 
 extern led_driver_t *led_driver;

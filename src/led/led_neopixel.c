@@ -96,9 +96,20 @@ void led_driver_color_neopixel(uint8_t color, uint32_t led_brightness, float pro
     neopixel_SetPixel(neopixel, &spx, 1);
 }
 
+static void led_driver_rgb_neopixel(uint32_t rgb, uint8_t brightness) {
+    /* Semantic frames carry explicit brightness; legacy PHY dimming must not
+     * quantize a breathing cue or make an authentication prompt invisible. */
+    uint8_t r = (uint8_t)((((rgb >> 16) & 255u) * brightness + 127u) / 255u);
+    uint8_t g = (uint8_t)((((rgb >> 8) & 255u) * brightness + 127u) / 255u);
+    uint8_t b = (uint8_t)(((rgb & 255u) * brightness + 127u) / 255u);
+    tNeopixel pixel_rgb = { .index = 0, .rgb = neopixel_rgb_ordered(r, g, b) };
+    neopixel_SetPixel(neopixel, &pixel_rgb, 1);
+}
+
 led_driver_t led_driver_neopixel = {
     .init = led_driver_init_neopixel,
     .set_color = led_driver_color_neopixel,
+    .set_rgb = led_driver_rgb_neopixel,
 };
 
 #endif

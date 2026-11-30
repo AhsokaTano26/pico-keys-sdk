@@ -26,6 +26,29 @@
 
 led_driver_t *led_driver = NULL;
 
+WEAK bool picokey_led_frame(uint32_t now, led_frame_t *frame) {
+    (void)now; (void)frame; return false;
+}
+WEAK bool picokey_led_blink(uint8_t count, uint8_t color, uint32_t on_ms, uint32_t off_ms) {
+    (void)count; (void)color; (void)on_ms; (void)off_ms; return false;
+}
+
+#if defined(PICO_PLATFORM) || defined(ESP_PLATFORM)
+static void render_frame(const led_frame_t *frame) {
+    if (!led_driver) return;
+    if (led_driver->set_rgb) { led_driver->set_rgb(frame->rgb, frame->brightness); return; }
+    uint8_t r = (uint8_t)(frame->rgb >> 16), g = (uint8_t)(frame->rgb >> 8), b = (uint8_t)frame->rgb;
+    uint8_t max = r > g ? r : g; if (b > max) max = b;
+    unsigned int bits = max ? (r * 2u >= max ? 1u : 0u) |
+                             (g * 2u >= max ? 2u : 0u) |
+                             (b * 2u >= max ? 4u : 0u) : 0;
+    const uint8_t palette[] = {0,1,2,4,3,5,6,7};
+    uint32_t brightness = ((uint32_t)frame->brightness * MAX_BTNESS + 254u) / 255u;
+    led_driver->set_color(palette[bits], brightness,
+                         frame->brightness && frame->rgb ? 1.0f : 0.0f);
+}
+#endif
+
 static uint32_t led_mode = MODE_NOT_MOUNTED;
 
 static volatile bool blink_pending = false;
@@ -57,6 +80,7 @@ void led_blink_n_times(uint8_t count, uint8_t color, uint32_t on_ms, uint32_t of
     if (count == 0 || on_ms == 0 || off_ms == 0) {
         return;
     }
+    if (picokey_led_blink(count, color, on_ms, off_ms)) return;
     blink_count = count;
     blink_color = color;
     blink_on_ms = on_ms;
@@ -79,6 +103,10 @@ void led_blinking_task(void) {
     static uint32_t blink_deadline_ms = 0;
 
     uint32_t now = board_millis();
+    led_frame_t frame;
+    bool semantic = picokey_led_frame(now, &frame);
+    /* A waiting touch/error takes priority over legacy confirmation hints. */
+    if (semantic && frame.priority >= 5) { render_frame(&frame); return; }
     uint32_t confirmation_ms = confirmation_duration;
     if (confirmation_ms != 0 && (uint32_t)(now - confirmation_started) < confirmation_ms &&
         led_mode == MODE_MOUNTED && !blink_pending && !blink_active) {
@@ -88,6 +116,7 @@ void led_blinking_task(void) {
         }
         return;
     }
+    if (semantic) { render_frame(&frame); return; }
     if (blink_pending) {
         blink_pending = false;
         blink_active = true;
