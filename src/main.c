@@ -45,6 +45,8 @@
 #include "mbedtls/sha256.h"
 
 extern int rescue_migrate_keydev(void);
+void picokey_device_config_init(void);
+WEAK void picokey_device_config_init(void) { }
 
 app_t apps[16];
 uint8_t num_apps = 0;
@@ -186,6 +188,7 @@ int main(void) {
 #endif
 
     led_init();
+    picokey_device_config_init();
 
     usb_init();
 

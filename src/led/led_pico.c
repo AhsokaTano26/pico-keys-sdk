@@ -66,9 +66,21 @@ static void led_driver_color_pico(uint8_t color, uint32_t led_brightness, float 
 #endif
 }
 
+static void led_driver_rgb_pico(uint32_t rgb, uint8_t brightness) {
+    bool on = rgb != 0 && brightness != 0;
+#if defined(ESP_PLATFORM) && defined(PICOKEYS_ESP_GPIO_LED_PIN)
+    gpio_put(gpio, on ? PICOKEYS_ESP_GPIO_LED_ACTIVE_LEVEL : !PICOKEYS_ESP_GPIO_LED_ACTIVE_LEVEL);
+#elif defined(PICO_DEFAULT_LED_PIN_INVERTED)
+    gpio_put(gpio, !on);
+#else
+    gpio_put(gpio, on);
+#endif
+}
+
 led_driver_t led_driver_pico = {
     .init = led_driver_init_pico,
     .set_color = led_driver_color_pico,
+    .set_rgb = led_driver_rgb_pico,
 };
 
 #endif
