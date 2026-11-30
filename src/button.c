@@ -347,7 +347,9 @@ void button_wait_poll(void) {
     if (cancel_button) {
         result = BUTTON_EV_CANCELLED;
     }
-    else if ((uint32_t)(now - async_button_started) >= async_button_timeout) {
+    else if ((uint32_t)(now - async_button_started) >= async_button_timeout ||
+             (!async_button_complete && async_button_pressed &&
+              (uint32_t)(now - async_button_started) > 15000u)) {
         result = BUTTON_EV_TIMEOUT;
     }
     else if (async_button_pressed & ~pressed) {

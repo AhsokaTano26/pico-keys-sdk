@@ -5,6 +5,29 @@
 #include "apdu.h"
 #include "pico_time.h"
 #include <stdatomic.h>
+#if defined(ESP_PLATFORM)
+#include "esp_timer.h"
+#elif defined(PICO_PLATFORM)
+#include "hardware/timer.h"
+#elif defined(_WIN32)
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
+uint64_t picokey_millis64(void) {
+#if defined(ESP_PLATFORM)
+    return (uint64_t)esp_timer_get_time() / 1000u;
+#elif defined(PICO_PLATFORM)
+    return time_us_64() / 1000u;
+#elif defined(_WIN32)
+    return GetTickCount64();
+#else
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+#endif
+}
 
 #ifndef ENABLE_EMULATION
 enum { IDLE, RESERVED, QUEUED, ACTIVE, DONE_OK, DONE_TIMEOUT, DONE_CANCEL };
@@ -12,6 +35,7 @@ static atomic_int state;
 /* Published by worker before QUEUED; completion and button state belong to USB. */
 static uint32_t started, duration, generation;
 static bool timed_out;
+static uint64_t confirmed_at;
 
 static void completed(button_event_t result) {
     if (atomic_load_explicit(&state, memory_order_acquire) != ACTIVE) return;
@@ -19,9 +43,18 @@ static void completed(button_event_t result) {
                result == BUTTON_EV_TIMEOUT || timed_out ? DONE_TIMEOUT : DONE_CANCEL;
     if (generation != apdu_session_epoch()) done = DONE_CANCEL;
     else if ((uint32_t)(board_millis() - started) >= duration) done = DONE_TIMEOUT;
+    if (done == DONE_OK) confirmed_at = picokey_millis64();
     atomic_store_explicit(&state, done, memory_order_release);
 }
 #endif
+
+uint64_t usb_presence_confirmed_at(void) {
+#ifdef ENABLE_EMULATION
+    return 0;
+#else
+    return confirmed_at; /* worker reads after acquiring its DONE event */
+#endif
+}
 
 int usb_wait_for_presence(uint32_t timeout_ms, uint32_t epoch) {
 #ifdef ENABLE_EMULATION
