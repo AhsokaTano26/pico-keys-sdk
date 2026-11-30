@@ -20,6 +20,7 @@
 #include "led/led.h"
 #include "button.h"
 #include "presence.h"
+#include "command.h"
 #include "pico_time.h"
 #if defined(PICO_PLATFORM)
 #include "pico/bootrom.h"
@@ -241,7 +242,7 @@ void timeout_start(void) {
 }
 
 bool is_busy(void) {
-    return timeout > 0 || picokey_transport_busy();
+    return timeout > 0 || usb_command_busy() || picokey_transport_busy();
 }
 
 WEAK bool picokey_transport_usb_begin(void) { return true; }
@@ -257,24 +258,33 @@ WEAK bool picokey_transport_wait_button(uint32_t timeout_seconds, int *result) {
     return false;
 }
 
-void usb_send_event(uint32_t flag) {
+bool usb_send_command(uint32_t accepted_epoch) {
 #ifndef ENABLE_EMULATION
     mutex_enter_blocking(&mutex);
 #endif
-    queue_add_blocking(&usb_to_card_q, &flag);
-    if (flag == EV_CMD_AVAILABLE) {
+    bool accepted = usb_command_begin(card_locked_itf, accepted_epoch);
+    if (accepted) {
+        uint32_t flag = EV_CMD_AVAILABLE;
+        queue_add_blocking(&usb_to_card_q, &flag);
         timeout_start();
     }
 #ifndef ENABLE_EMULATION
     mutex_exit(&mutex);
 #endif
+    return accepted;
+}
 
-    if (flag != EV_CMD_AVAILABLE) {
-        uint32_t m;
-        do {
-            queue_remove_blocking(&card_to_usb_q, &m);
-        } while (m != flag + 1);
-    }
+void usb_send_event(uint32_t flag) {
+    if (flag == EV_CMD_AVAILABLE) { (void)usb_send_command(apdu_session_epoch()); return; }
+#ifndef ENABLE_EMULATION
+    mutex_enter_blocking(&mutex);
+#endif
+    queue_add_blocking(&usb_to_card_q, &flag);
+#ifndef ENABLE_EMULATION
+    mutex_exit(&mutex);
+#endif
+    uint32_t m;
+    do { queue_remove_blocking(&card_to_usb_q, &m); } while (m != flag + 1);
 }
 
 void card_init_core1(void) {
@@ -301,7 +311,9 @@ void card_start(uint8_t itf, void *(*func)(void *)) {
 
 void card_exit(void) {
     if (card_locked_itf != ITF_TOTAL || card_locked_func != NULL) {
+        apdu_session_invalidate();
         usb_send_event(EV_EXIT);
+        usb_command_abandon(card_locked_itf);
         uint32_t m;
         while (queue_is_empty(&usb_to_card_q) == false) {
             if (queue_try_remove(&usb_to_card_q, &m) == false) {
@@ -381,11 +393,12 @@ int card_status(uint8_t itf) {
         //    printf("\n ------ M = %lu\n",m);
         if (has_m) {
             if (m == EV_EXEC_FINISHED) {
+                bool current = usb_command_finish(itf);
                 timeout_stop();
                 if (led_get_mode() == MODE_PROCESSING) {
                     led_set_mode(MODE_MOUNTED);
                 }
-                return PICOKEYS_OK;
+                return current ? PICOKEYS_OK : PICOKEYS_ERR_STALE_HANDLE;
             }
 #ifndef ENABLE_EMULATION
             else if ((m & 0xffu) == EV_PRESS_BUTTON) {

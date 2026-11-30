@@ -16,6 +16,7 @@ set(PICOKEYS_REQUIRES
     app_update
     esp_partition
     spi_flash
+    esp_timer
     esp_tinyusb
     efuse
     mbedtls
