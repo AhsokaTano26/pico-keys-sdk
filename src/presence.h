@@ -1,0 +1,8 @@
+/* Owned physical presence; isolated from protocol authorization caches.
+ * SPDX-License-Identifier: AGPL-3.0-or-later */
+#ifndef PICOKEYS_PRESENCE_H
+#define PICOKEYS_PRESENCE_H
+#include <stdint.h>
+int usb_wait_for_presence(uint32_t timeout_ms, uint32_t epoch);
+void usb_presence_task(void);
+#endif

@@ -49,6 +49,7 @@ static uint32_t async_button_pressed = 0;
 static uint32_t async_button_started = 0;
 static uint32_t async_button_timeout = 0;
 static uint32_t async_button_led_mode = MODE_MOUNTED;
+static void (*async_button_complete)(button_event_t);
 #endif
 
 bool is_req_button_pending(void) {
@@ -301,12 +302,18 @@ void button_wait_start(void) {
 }
 
 void button_wait_start_timeout(uint32_t timeout_seconds) {
+    (void)button_wait_start_callback(timeout_seconds, NULL);
+}
+
+bool button_wait_start_callback(uint32_t timeout_seconds, void (*complete)(button_event_t)) {
+    if (async_button_wait) return false;
     uint32_t button_timeout = timeout_seconds * 1000;
     if (button_timeout == 0 && !force_button_wait) {
         signal_emit(SIGNAL_USER_PRESENCE_COMPLETED);
         uint32_t flag = EV_BUTTON_PRESSED;
-        queue_try_add(&usb_to_card_q, &flag);
-        return;
+        if (complete) complete(BUTTON_EV_PRESSED);
+        else queue_try_add(&usb_to_card_q, &flag);
+        return true;
     }
     if (button_timeout == 0) {
         button_timeout = 30000;
@@ -317,6 +324,7 @@ void button_wait_start_timeout(uint32_t timeout_seconds) {
     signal_emit_param(SIGNAL_USER_PRESENCE_REQUEST, &data);
     cancel_button = false;
     async_button_wait = true;
+    async_button_complete = complete;
     async_button_armed = ~button_inputs_held();
     async_button_pressed = 0;
     async_button_started = board_millis();
@@ -324,6 +332,7 @@ void button_wait_start_timeout(uint32_t timeout_seconds) {
     async_button_led_mode = led_get_mode();
     req_button_pending = true;
     led_set_mode(MODE_BUTTON);
+    return true;
 }
 
 void button_wait_poll(void) {
@@ -338,7 +347,7 @@ void button_wait_poll(void) {
     if (cancel_button) {
         result = BUTTON_EV_CANCELLED;
     }
-    else if (async_button_started + async_button_timeout < now || (async_button_pressed && async_button_started + 15000 < now)) {
+    else if ((uint32_t)(now - async_button_started) >= async_button_timeout) {
         result = BUTTON_EV_TIMEOUT;
     }
     else if (async_button_pressed & ~pressed) {
@@ -360,7 +369,10 @@ void button_wait_poll(void) {
     else if (result == BUTTON_EV_CANCELLED) {
         flag = EV_BUTTON_CANCELLED;
     }
-    queue_try_add(&usb_to_card_q, &flag);
+    void (*complete)(button_event_t) = async_button_complete;
+    async_button_complete = NULL;
+    if (complete) complete(result);
+    else queue_try_add(&usb_to_card_q, &flag);
     if (result == BUTTON_EV_PRESSED) {
         signal_emit(SIGNAL_USER_PRESENCE_COMPLETED);
     }
