@@ -213,6 +213,10 @@ static void process_vendor_rx(uint8_t itf, const uint8_t *buffer, uint16_t bufsi
 
 void tud_vendor_rx_cb(uint8_t itf, const uint8_t *buffer, uint16_t bufsize) {
     if (!picokey_transport_usb_begin()) {
+        /* The engine gate also serializes TinyUSB callbacks with USB polling.
+         * A contending USB task is not a BLE transaction: retain the packet
+         * in the vendor FIFO and let ccid_task consume it after the gate opens. */
+        if (!picokey_transport_busy()) return;
         uint8_t discarded[64];
         uint32_t available;
         while ((available = tud_vendor_n_available(itf)) != 0) {
@@ -240,7 +244,7 @@ void tud_vendor_rx_cb(uint8_t itf, const uint8_t *buffer, uint16_t bufsize) {
 
 bool ccid_transport_idle(void) {
     for (uint8_t itf = 0; itf < ITF_SC_TOTAL; ++itf) {
-        if (ccid_rx[itf].w_ptr != ccid_rx[itf].r_ptr ||
+        if (tud_vendor_n_available(itf) || ccid_rx[itf].w_ptr != ccid_rx[itf].r_ptr ||
             ccid_tx[itf].w_ptr != ccid_tx[itf].r_ptr) {
             return false;
         }
@@ -464,6 +468,12 @@ static void process_ccid_task(void) {
 void ccid_task(void) {
     if (!picokey_transport_usb_begin()) {
         return;
+    }
+    for (uint8_t itf = 0; itf < ITF_SC_TOTAL; ++itf) {
+        if (tud_vendor_n_available(itf)) {
+            picokey_transport_usb_request();
+            process_vendor_rx(itf, NULL, 0);
+        }
     }
     process_ccid_task();
     picokey_transport_usb_end();
