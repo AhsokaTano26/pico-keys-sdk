@@ -42,6 +42,8 @@ extern bool touch_accept_button;
 extern volatile bool force_button_wait;
 extern uint32_t button_timeout_seconds(void);
 extern void button_wait_start_timeout(uint32_t timeout_seconds);
+extern bool button_wait_start_callback(uint32_t timeout_seconds,
+                                      void (*complete)(button_event_t));
 
 extern int (*button_pressed_cb)(uint8_t);
 

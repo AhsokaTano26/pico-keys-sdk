@@ -19,6 +19,7 @@
 #include "usb.h"
 #include "led/led.h"
 #include "button.h"
+#include "presence.h"
 #include "pico_time.h"
 #if defined(PICO_PLATFORM)
 #include "pico/bootrom.h"
@@ -349,6 +350,7 @@ static void usb_status_led_task(void) {
 }
 
 void usb_task(void) {
+    usb_presence_task();
 #ifdef USB_ITF_HID
     hid_task();
 #endif
