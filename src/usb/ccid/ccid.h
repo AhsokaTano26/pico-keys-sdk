@@ -42,6 +42,8 @@ enum ccid_state {
 };
 
 extern const uint8_t *ccid_atr;
+void ccid_transport_reset(void);
+bool ccid_control_abort(uint8_t itf,uint8_t slot,uint8_t seq);
 int ccid_send_wcid_event(const_byte_array_t data);
 
 PACK(

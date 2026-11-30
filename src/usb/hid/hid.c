@@ -31,9 +31,11 @@ static portMUX_TYPE mutex = portMUX_INITIALIZER_UNLOCKED;
 #include "picokeys_version.h"
 #include "apdu.h"
 #include "usb.h"
+#include "command.h"
 #include "button.h"
 
 extern void init_fido(void);
+extern void *cbor_thread(void *);
 bool is_nk = false;
 uint8_t (*get_version_major)(void) = NULL;
 uint8_t (*get_version_minor)(void) = NULL;
@@ -55,6 +57,53 @@ static uint16_t *send_buffer_size = NULL;
 static write_status_t *last_write_result = NULL;
 
 CTAPHID_FRAME *ctap_req = NULL, *ctap_resp = NULL;
+uint8_t last_cmd = 0;
+CTAPHID_FRAME last_req = { 0 };
+static uint32_t request_epoch, request_reset_generation, observed_reset;
+static void apply_hid_reset(void) {
+    uint32_t generation=usb_reset_generation();
+    if(observed_reset==generation) return;
+    observed_reset=generation;
+    msg_packet.len=msg_packet.current_len=0;
+    if(hid_rx) for(uint8_t i=0;i<ITF_HID_TOTAL;++i) {
+        hid_rx[i].r_ptr=hid_rx[i].w_ptr=0;
+        hid_tx[i].r_ptr=hid_tx[i].w_ptr=0;
+        send_buffer_size[i]=0;last_write_result[i]=WRITE_FAILED;
+    }
+}
+#define HID_ISOLATED_REPORTS 4u
+typedef struct { uint8_t data[HID_RPT_SIZE], itf; uint32_t epoch; } isolated_report_t;
+static isolated_report_t isolated_reports[HID_ISOLATED_REPORTS];
+static uint8_t isolated_head, isolated_count;
+static void isolated_pump(void) {
+    usb_io_lock();
+    while (isolated_count && isolated_reports[isolated_head].epoch != apdu_session_epoch()) {
+        isolated_head = (uint8_t)((isolated_head + 1u) % HID_ISOLATED_REPORTS); --isolated_count;
+    }
+    if (isolated_count) {
+        isolated_report_t *report = isolated_reports + isolated_head;
+        if (tud_hid_n_report(report->itf, 0, report->data, HID_RPT_SIZE)) {
+            isolated_head = (uint8_t)((isolated_head + 1u) % HID_ISOLATED_REPORTS); --isolated_count;
+        }
+    }
+    usb_io_unlock();
+}
+static void isolated_reply(uint8_t itf, const uint8_t *request, uint8_t command, uint8_t result) {
+    usb_io_lock();
+    uint32_t epoch = apdu_session_epoch();
+    while (isolated_count && isolated_reports[isolated_head].epoch != epoch) {
+        isolated_head = (uint8_t)((isolated_head + 1u) % HID_ISOLATED_REPORTS); --isolated_count;
+    }
+    if (isolated_count < HID_ISOLATED_REPORTS) {
+        isolated_report_t *report = isolated_reports + (isolated_head + isolated_count) % HID_ISOLATED_REPORTS;
+        memset(report->data, 0, sizeof(report->data));
+        memcpy(report->data, request, 4); report->data[4] = command;
+        report->data[6] = 1; report->data[7] = result;
+        report->itf = itf; report->epoch = epoch; ++isolated_count;
+    }
+    usb_io_unlock();
+    isolated_pump();
+}
 static void send_keepalive(void);
 int driver_process_usb_packet_hid(uint16_t read);
 int driver_write_hid(uint8_t itf, const_byte_array_t buffer);
@@ -273,7 +322,9 @@ int driver_write_hid(uint8_t itf, const_byte_array_t buffer) {
     if (last_write_result[itf] == WRITE_PENDING) {
         return 0;
     }
-    bool r = tud_hid_n_report(itf, 0, buffer.data, buffer_len);
+    usb_io_lock();
+    bool r = request_epoch==apdu_session_epoch() && tud_hid_n_report(itf, 0, buffer.data, buffer_len);
+    usb_io_unlock();
     last_write_result[itf] = r ? WRITE_PENDING : WRITE_FAILED;
     if (last_write_result[itf] == WRITE_FAILED) {
         return 0;
@@ -313,14 +364,43 @@ static void process_hid_report(uint8_t itf, uint8_t report_id, hid_report_type_t
 void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t const *buffer, uint16_t bufsize) {
     if (!picokey_transport_usb_begin()) {
         if (itf == ITF_HID_CTAP && bufsize == HID_RPT_SIZE && (buffer[4] & TYPE_INIT)) {
-            uint8_t busy[HID_RPT_SIZE] = {0};
-            memcpy(busy, buffer, 4);
-            busy[4] = CTAPHID_ERROR;
-            busy[6] = 1;
-            busy[7] = 0x06; // Channel busy; do not touch the shared CTAP buffers.
-            tud_hid_n_report(itf, 0, busy, sizeof(busy));
+            isolated_reply(itf, buffer, CTAPHID_ERROR, 0x06);
         }
         return;
+    }
+    apply_hid_reset();
+    uint32_t incoming_generation=usb_reset_generation();
+    if (usb_command_busy()) {
+        if (itf == ITF_HID_CTAP && bufsize == HID_RPT_SIZE && (buffer[4] & TYPE_INIT)) {
+            uint32_t cid; memcpy(&cid, buffer, sizeof(cid));
+            if (usb_command_owner() == ITF_HID && buffer[4] == CTAPHID_CANCEL &&
+                last_cmd == CTAPHID_CBOR && cid == last_req.cid && usb_command_epoch()==apdu_session_epoch()) {
+                cancel_button = true;
+                usb_io_lock();apdu_session_invalidate();usb_io_unlock();
+                isolated_reply(itf, buffer, CTAPHID_CBOR, CTAPHID_KEEPALIVE_CANCEL_STATUS);
+            } else isolated_reply(itf, buffer, CTAPHID_ERROR, 0x06);
+        }
+        picokey_transport_usb_end();
+        return;
+    }
+    if (itf == ITF_HID_CTAP && bufsize == HID_RPT_SIZE) {
+        if(!ccid_transport_idle() || hid_tx[itf].w_ptr!=hid_tx[itf].r_ptr || last_write_result[itf]==WRITE_PENDING) {
+            if(buffer[4]&TYPE_INIT)isolated_reply(itf,buffer,CTAPHID_ERROR,0x06);
+            picokey_transport_usb_end();return;
+        }
+        if(buffer[4]&TYPE_INIT) {
+            if(buffer[4]==CTAPHID_CBOR || buffer[4]>=CTAPHID_VENDOR_FIRST) card_start(ITF_HID,cbor_thread);
+            else if(buffer[4]==CTAPHID_MSG || buffer[4]==CTAPHID_OTP) card_start(ITF_HID,apdu_thread);
+            usb_io_lock();
+            uint32_t cid;memcpy(&cid,buffer,4);
+            if(cid!=last_req.cid)apdu_session_invalidate();
+            apdu_transport_select(APDU_TRANSPORT_HID,itf);
+            request_epoch=apdu_session_epoch();request_reset_generation=incoming_generation;
+            usb_io_unlock();
+        }
+        if(incoming_generation!=usb_reset_generation() || request_reset_generation!=incoming_generation) {
+            picokey_transport_usb_end();return;
+        }
     }
     picokey_transport_usb_request();
     process_hid_report(itf, report_id, report_type, buffer, bufsize);
@@ -346,9 +426,7 @@ int ctap_error(uint8_t error) {
     return 0;
 }
 
-uint8_t last_cmd = 0;
 uint8_t last_seq = 0;
-CTAPHID_FRAME last_req = { 0 };
 uint32_t lock = 0;
 uint32_t lock_cid = 0;
 static uint32_t next_cid = 1;
@@ -378,7 +456,6 @@ int driver_process_usb_nopacket_hid(void) {
 }
 
 extern const uint8_t fido_aid[], u2f_aid[], oath_aid[];
-extern void *cbor_thread(void *);
 
 uint16_t *get_send_buffer_size(uint8_t itf) {
     return &send_buffer_size[itf];
@@ -472,6 +549,11 @@ int driver_process_usb_packet_hid(uint16_t read) {
         }
         if (ctap_req->init.cmd == CTAPHID_INIT) {
             card_exit();
+            usb_io_lock();
+            bool valid=request_reset_generation==usb_reset_generation();
+            if(valid)request_epoch=apdu_session_epoch();
+            usb_io_unlock();
+            if(!valid)return 0;
             hid_tx[ITF_HID_CTAP].r_ptr = hid_tx[ITF_HID_CTAP].w_ptr = 0;
             init_fido();
             CTAPHID_INIT_REQ *req = (CTAPHID_INIT_REQ *) ctap_req->init.data;
@@ -591,10 +673,10 @@ int driver_process_usb_packet_hid(uint16_t read) {
             thread_type = 1;
 
             if (msg_packet.current_len == msg_packet.len && msg_packet.len > 0) {
-                apdu_sent = apdu_process(ITF_HID_CTAP, CONST_BYTE_ARRAY(msg_packet.data, msg_packet.len));
+                apdu_sent = apdu_process_transport(APDU_TRANSPORT_HID, ITF_HID_CTAP, CONST_BYTE_ARRAY(msg_packet.data, msg_packet.len));
             }
             else {
-                apdu_sent = apdu_process(ITF_HID_CTAP, CONST_BYTE_ARRAY(ctap_req->init.data, MSG_LEN(ctap_req)));
+                apdu_sent = apdu_process_transport(APDU_TRANSPORT_HID, ITF_HID_CTAP, CONST_BYTE_ARRAY(ctap_req->init.data, MSG_LEN(ctap_req)));
             }
             DEBUG_PAYLOAD(apdu.data, (int) apdu.nc);
             msg_packet.len = msg_packet.current_len = 0;
@@ -634,14 +716,14 @@ int driver_process_usb_packet_hid(uint16_t read) {
             else if (apdu_sent == 2) {
                 card_start(ITF_HID, cbor_thread);
             }
-            usb_send_event(EV_CMD_AVAILABLE);
+            (void)usb_send_command(request_epoch);
         }
     }
     return apdu_sent;
 }
 
 static void send_keepalive(void) {
-    if (thread_type == 1 || cancel_button) {
+    if (request_epoch!=apdu_session_epoch() || thread_type == 1 || cancel_button) {
         return;
     }
     uint32_t now = board_millis();
@@ -677,6 +759,7 @@ void driver_exec_finished_hid(uint16_t size_next) {
 }
 
 void driver_exec_finished_cont_hid(uint8_t itf, uint16_t size_next, uint16_t offset) {
+    if(request_epoch!=apdu_session_epoch())return;
     offset -= 7;
     ctap_resp = (CTAPHID_FRAME *) (hid_tx[itf].buffer + offset);
     ctap_resp->cid = ctap_req->cid;
@@ -691,6 +774,12 @@ void driver_exec_finished_cont_hid(uint8_t itf, uint16_t size_next, uint16_t off
 }
 
 static void process_hid_task(void) {
+    apply_hid_reset();
+    if(request_epoch!=apdu_session_epoch() && hid_tx) {
+        hid_tx[ITF_HID_CTAP].r_ptr=hid_tx[ITF_HID_CTAP].w_ptr=0;
+        send_buffer_size[ITF_HID_CTAP]=0;last_write_result[ITF_HID_CTAP]=WRITE_FAILED;
+        msg_packet.len=msg_packet.current_len=0;
+    }
     const uint32_t status_poll_interval_ms = 1;
     static uint32_t last_status_poll_ms = 0;
 #ifdef ENABLE_EMULATION
@@ -750,6 +839,7 @@ static void process_hid_task(void) {
 }
 
 void hid_task(void) {
+    isolated_pump();
     if (!picokey_transport_usb_begin()) {
         return;
     }

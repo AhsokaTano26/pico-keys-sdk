@@ -28,6 +28,7 @@ void apdu_session_invalidate(void) {
 }
 #include "led/led.h"
 #include "usb.h"
+#include "usb/command.h"
 #include <stdio.h>
 #ifdef ESP_PLATFORM
 #include "compat/esp_compat.h"
@@ -39,6 +40,28 @@ void apdu_session_invalidate(void) {
 uint8_t *rdata_gr = NULL;
 uint16_t rdata_bk = 0x0;
 static bool response_pending = false;
+static uint16_t transport_owner = UINT16_MAX;
+static apdu_transport_t request_transport, response_transport;
+static uint8_t request_itf, response_itf;
+static uint8_t command_storage[8192];
+
+void apdu_transport_select(apdu_transport_t transport, uint8_t itf) {
+    uint16_t next = (uint16_t)(((uint16_t)transport << 8) | itf);
+    if (transport_owner != UINT16_MAX && transport_owner != next) apdu_session_invalidate();
+    transport_owner = next;
+}
+
+static void send_continuation(uint8_t itf, uint16_t size, uint16_t offset) {
+#ifdef ENABLE_EMULATION
+    if (request_transport == APDU_TRANSPORT_EMULATION) driver_exec_finished_cont_emul(itf, size, offset);
+#endif
+#ifdef USB_ITF_HID
+    if (request_transport == APDU_TRANSPORT_HID) driver_exec_finished_cont_hid(itf, size, offset);
+#endif
+#ifdef USB_ITF_CCID
+    if (request_transport == APDU_TRANSPORT_CCID) driver_exec_finished_cont_ccid(itf, size, offset);
+#endif
+}
 extern uint32_t timeout;
 bool is_chaining = false;
 uint8_t chain_buf[2038];
@@ -57,7 +80,7 @@ int process_apdu(void) {
         if (current_app && current_app->unload) current_app->unload();
     }
     bool is_select = INS(apdu) == 0xA4 && P1(apdu) == 0x04 && (P2(apdu) == 0x00 || P2(apdu) == 0x04);
-    led_set_mode(MODE_PROCESSING);
+
     if (CLA(apdu) & 0x10) {
         size_t chain_used = 0;
         if (!is_chaining) {
@@ -129,6 +152,18 @@ int process_apdu(void) {
 }
 
 uint16_t apdu_process(uint8_t itf, const_byte_array_t buffer) {
+#ifdef ENABLE_EMULATION
+    return apdu_process_transport(APDU_TRANSPORT_EMULATION, itf, buffer);
+#elif defined(USB_ITF_HID)
+    return apdu_process_transport(APDU_TRANSPORT_HID, itf, buffer);
+#else
+    return apdu_process_transport(APDU_TRANSPORT_CCID, itf, buffer);
+#endif
+}
+
+uint16_t apdu_process_transport(apdu_transport_t transport, uint8_t itf, const_byte_array_t buffer) {
+    apdu_transport_select(transport, itf);
+    request_transport = transport; request_itf = itf;
     uint32_t expected_size;
     uint16_t buffer_size = 0;
 
@@ -147,11 +182,13 @@ uint16_t apdu_process(uint8_t itf, const_byte_array_t buffer) {
         memset(chain_header, 0, sizeof(chain_header));
     }
 
-    if (buffer.len < 4 || buffer.len > UINT16_MAX || buffer.data == NULL) {
+    if (buffer.len < 4 || buffer.len > sizeof(command_storage) || buffer.data == NULL) {
         return 0;
     }
     buffer_size = (uint16_t)buffer.len;
-    apdu.header = (uint8_t *)buffer.data;
+    /* Status and other USB traffic may recycle the RX buffer during touch. */
+    memmove(command_storage, buffer.data, buffer.len);
+    apdu.header = command_storage;
     apdu.nc = apdu.ne = 0;
     if (buffer_size == 4) {
         apdu.nc = apdu.ne = 0;
@@ -207,7 +244,7 @@ uint16_t apdu_process(uint8_t itf, const_byte_array_t buffer) {
     //printf("apdu.nc %u, apdu.ne %u\n",apdu.nc,apdu.ne);
     if (apdu.header[1] == 0xc0) {
         //printf("apdu.ne %u, apdu.rlen %d, bk %x\n",apdu.ne,apdu.rlen,rdata_bk);
-        if (!response_pending || !rdata_gr) {
+        if (!response_pending || !rdata_gr || response_transport != transport || response_itf != itf) {
             rdata_gr = apdu.rdata;
             return 1;
         }
@@ -215,20 +252,7 @@ uint16_t apdu_process(uint8_t itf, const_byte_array_t buffer) {
         rdata_gr[0] = rdata_bk >> 8;
         rdata_gr[1] = rdata_bk & 0xff;
         if (apdu.rlen <= apdu.ne) {
-#ifndef ENABLE_EMULATION
-#ifdef USB_ITF_HID
-            if (itf == ITF_HID_CTAP) {
-                driver_exec_finished_cont_hid(itf, apdu.rlen + 2, (uint16_t)(rdata_gr - apdu.rdata));
-            }
-#endif
-#ifdef USB_ITF_CCID
-            if (itf == ITF_SC_CCID || itf == ITF_SC_WCID) {
-                driver_exec_finished_cont_ccid(itf, apdu.rlen + 2, (uint16_t)(rdata_gr - apdu.rdata));
-            }
-#endif
-#else
-            driver_exec_finished_cont_emul(itf, apdu.rlen + 2, (uint16_t)(rdata_gr - apdu.rdata));
-#endif
+            send_continuation(itf, apdu.rlen + 2, (uint16_t)(rdata_gr - apdu.rdata));
             //Prepare next RAPDU
             apdu.sw = 0;
             apdu.rlen = 0;
@@ -245,20 +269,8 @@ uint16_t apdu_process(uint8_t itf, const_byte_array_t buffer) {
             else {
                 rdata_gr[1] = (uint8_t)(apdu.rlen - apdu.ne);
             }
-#ifndef ENABLE_EMULATION
-#ifdef USB_ITF_HID
-            if (itf == ITF_HID_CTAP) {
-                driver_exec_finished_cont_hid(itf, (uint16_t)(apdu.ne + 2), (uint16_t)(rdata_gr - apdu.ne - apdu.rdata));
-            }
-#endif
-#ifdef USB_ITF_CCID
-            if (itf == ITF_SC_CCID || itf == ITF_SC_WCID) {
-                driver_exec_finished_cont_ccid(itf, (uint16_t)(apdu.ne + 2), (uint16_t)(rdata_gr - apdu.ne - apdu.rdata));
-            }
-#endif
-#else
-            driver_exec_finished_cont_emul(itf, (uint16_t)(apdu.ne + 2), (uint16_t)(rdata_gr - apdu.ne - apdu.rdata));
-#endif
+            send_continuation(itf, (uint16_t)(apdu.ne + 2),
+                              (uint16_t)(rdata_gr - apdu.ne - apdu.rdata));
             apdu.rlen -= (uint16_t)apdu.ne;
             response_pending = true;
         }
@@ -287,6 +299,8 @@ void *apdu_thread(void *arg) {
     while (1) {
         uint32_t m = 0;
         queue_remove_blocking(&usb_to_card_q, &m);
+        if (m == EV_EXIT) break;
+        uint32_t accepted_generation = usb_command_epoch();
         uint32_t flag = m + 1;
         if (m != EV_CMD_AVAILABLE) {
             queue_add_blocking(&card_to_usb_q, &flag);
@@ -296,16 +310,16 @@ void *apdu_thread(void *arg) {
             set_res_sw(0x6f, 0x00);
             goto done;
         }
-        else if (m == EV_EXIT) {
-            break;
-        }
-
-        process_apdu();
+        if (accepted_generation == apdu_session_epoch()) process_apdu();
 
 done:   ;
         apdu_finish();
 
         finished_data_size = apdu_next();
+        if (accepted_generation != apdu_session_epoch()) {
+            apdu.rlen = 0; apdu.sw = 0; finished_data_size = 0;
+        }
+        usb_command_completed(accepted_generation);
         flag = EV_EXEC_FINISHED;
         queue_add_blocking(&card_to_usb_q, &flag);
 #ifdef ESP_PLATFORM
@@ -313,10 +327,12 @@ done:   ;
 #endif
     }
     //printf("EXIT !!!!!!\n");
-    if (current_app && current_app->unload) {
-        current_app->unload();
+    if (current_app) {
+        if (current_app->unload) current_app->unload();
         current_app = NULL;
     }
+    uint32_t exited = EV_EXIT + 1;
+    queue_add_blocking(&card_to_usb_q, &exited);
     return NULL;
 }
 
@@ -332,6 +348,7 @@ void apdu_finish(void) {
 }
 
 uint16_t apdu_next(void) {
+    response_transport = request_transport; response_itf = request_itf;
     if (apdu.sw != 0) {
         if (apdu.rlen <= apdu.ne) {
             response_pending = false;

@@ -102,6 +102,7 @@ extern void usb_set_timeout_counter(uint8_t itf, uint32_t v);
 extern void card_init_core1(void);
 
 extern void usb_send_event(uint32_t flag);
+bool usb_send_command(uint32_t accepted_epoch);
 extern void timeout_stop(void);
 extern void timeout_start(void);
 extern bool is_busy(void);
