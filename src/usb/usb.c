@@ -21,6 +21,9 @@
 #include "button.h"
 #include "presence.h"
 #include "command.h"
+#ifdef ESP_PLATFORM
+#include "card_worker_esp.h"
+#endif
 #include "pico_time.h"
 #if defined(PICO_PLATFORM)
 #include "pico/bootrom.h"
@@ -293,20 +296,33 @@ void card_init_core1(void) {
 
 volatile uint16_t finished_data_size = 0;
 
-void card_start(uint8_t itf, void *(*func)(void *)) {
-    timeout_start();
+WEAK bool usb_card_worker_launch(void *(*func)(void *)) {
+#if defined(ESP_PLATFORM)
+    return usb_card_worker_launch_esp(func,ITF_TOTAL);
+#elif defined(PICO_PLATFORM)
+    multicore_launch_func_core1(func);
+    return true;
+#else
+    return multicore_launch_func_core1(func) == 0;
+#endif
+}
+
+bool card_start(uint8_t itf, void *(*func)(void *)) {
     if (card_locked_itf != itf || card_locked_func != func) {
-        if (card_locked_itf != ITF_TOTAL || card_locked_func != NULL) {
-            card_exit();
-        }
+        if (card_locked_itf != ITF_TOTAL || card_locked_func != NULL) card_exit();
         if (func) {
+#ifndef ESP_PLATFORM
             multicore_reset_core1();
-            multicore_launch_func_core1(func);
+#endif
+            if (!usb_card_worker_launch(func)) {
+                card_locked_itf=ITF_TOTAL;card_locked_func=NULL;
+                timeout_stop();return false;
+            }
         }
         led_set_mode(MODE_MOUNTED);
-        card_locked_itf = itf;
-        card_locked_func = func;
+        card_locked_itf=itf;card_locked_func=func;
     }
+    return true;
 }
 
 void card_exit(void) {
@@ -332,12 +348,10 @@ void card_exit(void) {
 #endif
         }
         led_set_mode(MODE_SUSPENDED);
-#ifdef ESP_PLATFORM
-        hcore1 = NULL;
-#endif
     }
     card_locked_itf = ITF_TOTAL;
     card_locked_func = NULL;
+    timeout_stop();
 }
 extern void hid_task(void);
 extern void ccid_task(void);

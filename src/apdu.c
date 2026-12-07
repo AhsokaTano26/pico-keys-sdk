@@ -43,7 +43,32 @@ static bool response_pending = false;
 static uint16_t transport_owner = UINT16_MAX;
 static apdu_transport_t request_transport, response_transport;
 static uint8_t request_itf, response_itf;
-static uint8_t command_storage[8192];
+#define COMMAND_SNAPSHOT_MAX 8192u
+static uint8_t *command_storage;
+static size_t command_capacity;
+static void wipe_command(uint8_t *data,size_t size) {
+    volatile uint8_t *p=data;
+    while(size--)*p++=0;
+}
+static bool copy_command(const_byte_array_t buffer,size_t required) {
+    uint8_t *next=command_storage;
+    if(required>command_capacity) {
+        next=malloc(required);
+        if(!next)return false;
+    }
+    memmove(next,buffer.data,buffer.len);
+    if(next!=command_storage) {
+        wipe_command(command_storage,command_capacity);free(command_storage);
+        command_storage=next;command_capacity=required;
+    }
+    wipe_command(command_storage+buffer.len,command_capacity-buffer.len);
+    return true;
+}
+static void release_command(void) {
+    wipe_command(command_storage,command_capacity);free(command_storage);
+    command_storage=NULL;command_capacity=0;
+    apdu.header=apdu.data=NULL;apdu.nc=apdu.ne=0;
+}
 
 void apdu_transport_select(apdu_transport_t transport, uint8_t itf) {
     uint16_t next = (uint16_t)(((uint16_t)transport << 8) | itf);
@@ -56,7 +81,7 @@ static void send_continuation(uint8_t itf, uint16_t size, uint16_t offset) {
     if (request_transport == APDU_TRANSPORT_EMULATION) driver_exec_finished_cont_emul(itf, size, offset);
 #endif
 #ifdef USB_ITF_HID
-    if (request_transport == APDU_TRANSPORT_HID) driver_exec_finished_cont_hid(itf, size, offset);
+    if (request_transport == APDU_TRANSPORT_HID) driver_exec_finished_cont_hid(itf, size, (uint16_t)(offset + 7u));
 #endif
 #ifdef USB_ITF_CCID
     if (request_transport == APDU_TRANSPORT_CCID) driver_exec_finished_cont_ccid(itf, size, offset);
@@ -182,13 +207,27 @@ uint16_t apdu_process_transport(apdu_transport_t transport, uint8_t itf, const_b
         memset(chain_header, 0, sizeof(chain_header));
     }
 
-    if (buffer.len < 4 || buffer.len > sizeof(command_storage) || buffer.data == NULL) {
+    if (buffer.len < 4 || buffer.len > COMMAND_SNAPSHOT_MAX || buffer.data == NULL) {
         return 0;
     }
     buffer_size = (uint16_t)buffer.len;
     /* Status and other USB traffic may recycle the RX buffer during touch. */
-    memmove(command_storage, buffer.data, buffer.len);
+    size_t required=buffer.len;
+    /* Final chain assembly expands the last incoming APDU in place. */
+    if(is_chaining && required<sizeof(chain_buf)+7u)required=sizeof(chain_buf)+7u;
+    if (!copy_command(buffer,required)) {
+        /* No worker is dispatched. Discard an older continuation/chain and
+         * report memory exhaustion on the accepted transport and sequence. */
+        response_pending=false;rdata_gr=NULL;rdata_bk=0;
+        is_chaining=false;chain_ptr=NULL;
+        memset(chain_buf,0,sizeof(chain_buf));memset(chain_header,0,sizeof(chain_header));
+        apdu.rlen=0;apdu.ne=256;apdu.sw=0x6A84;
+        if(apdu.rdata) { apdu_finish();(void)apdu_next();send_continuation(itf,2,0); }
+        return 0;
+    }
     apdu.header = command_storage;
+    /* Length-only forms must not retain a pointer into a freed snapshot. */
+    apdu.data = command_storage + 4;
     apdu.nc = apdu.ne = 0;
     if (buffer_size == 4) {
         apdu.nc = apdu.ne = 0;
@@ -331,6 +370,7 @@ done:   ;
         if (current_app->unload) current_app->unload();
         current_app = NULL;
     }
+    release_command();
     uint32_t exited = EV_EXIT + 1;
     queue_add_blocking(&card_to_usb_q, &exited);
     return NULL;

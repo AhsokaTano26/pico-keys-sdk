@@ -59,8 +59,9 @@ typedef SemaphoreHandle_t semaphore_t;
 #define sem_release(a) xSemaphoreGive(*(a))
 #define sem_acquire_blocking(a) xSemaphoreTake(*(a), portMAX_DELAY)
 #define multicore_lockout_victim_init() (void)0
-static inline bool multicore_lockout_start_timeout_us(int a) { if (hcore1) { vTaskSuspend(hcore1); } return true; }
-static inline bool multicore_lockout_end_timeout_us(int a) { if (hcore1) { vTaskResume(hcore1); } return true; }
+#include "usb/card_worker_esp.h"
+static inline bool multicore_lockout_start_timeout_us(int a) { (void)a;return usb_card_worker_flash_begin_esp(); }
+static inline bool multicore_lockout_end_timeout_us(int a) { (void)a;return usb_card_worker_flash_end_esp(); }
 
 #endif
 

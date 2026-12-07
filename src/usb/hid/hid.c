@@ -155,7 +155,12 @@ int driver_init_hid(void) {
 
     ctap_resp = (CTAPHID_FRAME *) (hid_tx[ITF_HID_CTAP].buffer);
     apdu.rdata = ctap_resp->init.data;
-    memset(ctap_resp, 0, sizeof(CTAPHID_FRAME));
+    /* GET RESPONSE reuses bytes beyond the previous short-Le reply. The APDU
+     * parser validates the pending response's transport and session. */
+    bool get_response = FRAME_TYPE(ctap_req) == TYPE_INIT &&
+                        ctap_req->init.cmd == CTAPHID_MSG &&
+                        MSG_LEN(ctap_req) >= 4 && ctap_req->init.data[1] == 0xC0;
+    memset(ctap_resp, 0, get_response ? 7u : sizeof(CTAPHID_FRAME));
 
     usb_set_timeout_counter(ITF_HID, 200);
 
@@ -322,15 +327,27 @@ int driver_write_hid(uint8_t itf, const_byte_array_t buffer) {
     if (last_write_result[itf] == WRITE_PENDING) {
         return 0;
     }
+    /* Padding belongs to the USB report, not to the retained APDU response.
+     * Clearing the source buffer here would destroy later GET RESPONSE data. */
+    uint8_t report[HID_RPT_SIZE] = {0};
+    const uint8_t *output = buffer.data;
+    if (buffer_len == sizeof(report)) {
+        const CTAPHID_FRAME *frame = (const CTAPHID_FRAME *)buffer.data;
+        bool initial = FRAME_TYPE(frame) == TYPE_INIT;
+        size_t header = initial ? 7u : 5u;
+        size_t payload = initial ? MSG_LEN(frame) : send_buffer_size[itf];
+        memcpy(report, buffer.data, header + MIN(sizeof(report) - header, payload));
+        output = report;
+    }
     usb_io_lock();
-    bool r = request_epoch==apdu_session_epoch() && tud_hid_n_report(itf, 0, buffer.data, buffer_len);
+    bool r = request_epoch==apdu_session_epoch() && tud_hid_n_report(itf, 0, output, buffer_len);
     usb_io_unlock();
     last_write_result[itf] = r ? WRITE_PENDING : WRITE_FAILED;
     if (last_write_result[itf] == WRITE_FAILED) {
         return 0;
     }
 #ifdef ENABLE_EMULATION
-    tud_hid_report_complete_cb(ITF_HID_CTAP, buffer.data, buffer_len);
+    tud_hid_report_complete_cb(ITF_HID_CTAP, output, buffer_len);
 #endif
     return buffer_len > 64 ? 64 : buffer_len;
 }
@@ -389,8 +406,15 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t rep
             picokey_transport_usb_end();return;
         }
         if(buffer[4]&TYPE_INIT) {
-            if(buffer[4]==CTAPHID_CBOR || buffer[4]>=CTAPHID_VENDOR_FIRST) card_start(ITF_HID,cbor_thread);
-            else if(buffer[4]==CTAPHID_MSG || buffer[4]==CTAPHID_OTP) card_start(ITF_HID,apdu_thread);
+            bool ready=true;
+            if(buffer[4]==CTAPHID_MSG || buffer[4]==CTAPHID_OTP) ready=card_start(ITF_HID,apdu_thread);
+            else if(buffer[4]==CTAPHID_CBOR || (buffer[4]>=CTAPHID_VENDOR_FIRST &&
+                    buffer[4]!=CTAPHID_VERSION && buffer[4]!=CTAPHID_UUID && buffer[4]!=CTAPHID_ADMIN))
+                ready=card_start(ITF_HID,cbor_thread);
+            if(!ready) {
+                isolated_reply(itf,buffer,CTAPHID_ERROR,0x7F);
+                picokey_transport_usb_end();return;
+            }
             usb_io_lock();
             uint32_t cid;memcpy(&cid,buffer,4);
             if(cid!=last_req.cid)apdu_session_invalidate();
@@ -710,14 +734,12 @@ int driver_process_usb_packet_hid(uint16_t read) {
         //tud_hid_report(0, buffer, bufsize);
         //printf("END\n");
         if (apdu_sent > 0) {
-            if (apdu_sent == 1) {
-                card_start(ITF_HID, apdu_thread);
-            }
-            else if (apdu_sent == 2) {
-                card_start(ITF_HID, cbor_thread);
-            }
-            (void)usb_send_command(request_epoch);
+            bool ready=apdu_sent==1 ? card_start(ITF_HID,apdu_thread) :
+                       apdu_sent==2 ? card_start(ITF_HID,cbor_thread) : true;
+            if(ready)(void)usb_send_command(request_epoch);
+            else isolated_reply(ITF_HID_CTAP,(const uint8_t *)ctap_req,CTAPHID_ERROR,0x7F);
         }
+        else if(msg_packet.len==0) timeout_stop();
     }
     return apdu_sent;
 }

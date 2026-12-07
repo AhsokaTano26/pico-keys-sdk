@@ -533,9 +533,12 @@ int driver_process_usb_packet_ccid(uint8_t itf, uint16_t rx_read) {
                     ccid_write_fast(itf, CONST_BYTE_ARRAY((const uint8_t *)ccid_resp_fast[itf], 10));
                     return 0;
                 }
-#ifndef ENABLE_EMULATION
-                card_start(sc_itf_to_usb_itf(itf), apdu_thread);
-#endif
+                if (!card_start(sc_itf_to_usb_itf(itf), apdu_thread)) {
+                    uint8_t failure[10]={0x80,0,0,0,0,0,0,0,0xFB,0};
+                    failure[6]=ccid_header[itf]->bSeq;failure[7]=(uint8_t)(0x40|ccid_status);
+                    ccid_write_fast(itf,CONST_BYTE_ARRAY(failure,sizeof(failure)));
+                    return 0;
+                }
                 apdu_transport_select(APDU_TRANSPORT_CCID, itf);
                 usb_io_lock();
                 bool valid=rx_generation[itf]==usb_reset_generation();
@@ -546,11 +549,8 @@ int driver_process_usb_packet_ccid(uint8_t itf, uint16_t rx_read) {
                 if(!valid) return 0;
                 apdu.rdata = &ccid_response[itf]->apdu;
                 apdu_sent = apdu_process_transport(APDU_TRANSPORT_CCID, itf, CONST_BYTE_ARRAY(&ccid_header[itf]->apdu, (uint16_t)ccid_header[itf]->dwLength));
-#ifndef ENABLE_EMULATION
-                if (apdu_sent > 0) {
-                    (void)usb_send_command(command_epoch[itf]);
-                }
-#endif
+                if (apdu_sent > 0) (void)usb_send_command(command_epoch[itf]);
+                else timeout_stop();
             }
             return (uint16_t)apdu_sent;
         }
